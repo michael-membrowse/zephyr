@@ -1,0 +1,17 @@
+[
+  {
+    "target_name": "nrf52840dk-kernel",
+    "board": "nrf52840dk/nrf52840",
+    "app": "tests/benchmarks/footprints"
+  },
+  {
+    "target_name": "nucleo_g071rb-kernel",
+    "board": "nucleo_g071rb",
+    "app": "tests/benchmarks/footprints"
+  },
+  {
+    "target_name": "nrf52840dk-bt-beacon",
+    "board": "nrf52840dk/nrf52840",
+    "app": "samples/bluetooth/beacon"
+  }
+]

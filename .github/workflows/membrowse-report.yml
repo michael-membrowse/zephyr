@@ -1,0 +1,170 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Memory footprint of the targets in .github/membrowse-targets.json, uploaded to
+# MemBrowse for every push to main and for pull requests that touch the code
+# those targets are mostly made of.
+#
+# Advisory: exceeding a memory budget or failing to upload does not fail the
+# job, and it must not be added to the required checks.
+#
+# Forks run this only when the repository variable MEMBROWSE_ENABLED is 'true'.
+
+name: MemBrowse Memory Report
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/membrowse-targets.json'
+      - '.github/workflows/membrowse-report.yml'
+      - 'arch/arm/**'
+      - 'arch/common/**'
+      - 'include/zephyr/arch/arm/**'
+      - 'include/zephyr/bluetooth/**'
+      - 'include/zephyr/kernel.h'
+      - 'include/zephyr/kernel/**'
+      - 'include/zephyr/kernel_structs.h'
+      - 'include/zephyr/logging/**'
+      - 'include/zephyr/sys/**'
+      - 'kernel/**'
+      - 'lib/heap/**'
+      - 'lib/libc/**'
+      - 'lib/net_buf/**'
+      - 'lib/os/**'
+      - 'lib/utils/**'
+      - 'samples/bluetooth/beacon/**'
+      - 'subsys/bluetooth/common/**'
+      - 'subsys/bluetooth/controller/**'
+      - 'subsys/bluetooth/host/**'
+      - 'subsys/logging/**'
+      - 'tests/benchmarks/footprints/**'
+      - 'SDK_VERSION'
+
+permissions:
+  contents: read
+
+# One group per commit on main: a shared group would drop pending runs when
+# merges come in bursts and leave commits without a report.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  report:
+    name: Memory report
+    if: github.repository == 'zephyrproject-rtos/zephyr' || vars.MEMBROWSE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      MEMBROWSE_VERSION: 1.5.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: zephyr
+          fetch-depth: 2
+
+      # Kconfig files are never ignored: every build parses all of them. Of the
+      # vendor specific trees only sources that no target compiles are ignored,
+      # so a target that uses another driver class or SoC family needs its
+      # directories added to the second list.
+      - name: Check whether the push can affect a target
+        id: changes
+        working-directory: zephyr
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          identical=false
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] &&
+             git fetch --quiet --depth=1 origin "${BEFORE}" &&
+             git diff --quiet "${BEFORE}" HEAD -- . \
+               ':!.github' ':!boards' ':!doc' ':!samples' ':!tests' \
+               ':!*.md' ':!*.rst' ':!MAINTAINERS.yml' \
+               ':(exclude,glob)arch/**/*.[chS]' \
+               ':(exclude,glob)drivers/**/*.[chS]' \
+               ':(exclude,glob)dts/**/*.dtsi' \
+               ':(exclude,glob)soc/**/*.[chS]' &&
+             git diff --quiet "${BEFORE}" HEAD -- \
+               .github/membrowse-targets.json \
+               .github/workflows/membrowse-report.yml \
+               arch/arm arch/common \
+               ':(glob)boards/*' boards/common \
+               boards/nordic/nrf52840dk boards/st/nucleo_g071rb \
+               drivers/clock_control drivers/console drivers/entropy drivers/gpio \
+               drivers/interrupt_controller drivers/pinctrl drivers/reset \
+               drivers/serial drivers/timer \
+               ':(glob)dts/arm/*' dts/arm/nordic dts/arm/st dts/common dts/vendor/nordic \
+               samples/bluetooth/beacon \
+               soc/nordic soc/st \
+               tests/benchmarks/footprints; then
+            identical=true
+          fi
+          echo "identical=${identical}" | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Set up Python
+        if: steps.changes.outputs.identical != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12
+
+      # The compiler cache is off: it would save a new entry on every run and
+      # evict the caches of other workflows.
+      - name: Setup Zephyr project
+        if: steps.changes.outputs.identical != 'true'
+        uses: zephyrproject-rtos/action-zephyr-setup@cc223fe61661d8573c1cd3f95f72f90cce729ae9 # v1.0.16
+        with:
+          app-path: zephyr
+          toolchains: arm-zephyr-eabi
+          west-project-filter: -.*,+cmsis_6,+hal_nordic,+hal_stm32
+          enable-ccache: 'false'
+
+      # The boot banner contains the build version, which defaults to the output
+      # of git describe. Its length depends on the tags and the history of the
+      # checkout, so fix it to keep the sizes comparable.
+      - name: Build
+        if: steps.changes.outputs.identical != 'true'
+        working-directory: zephyr
+        run: |
+          status=0
+          while IFS=$'\t' read -r name board app; do
+            echo "::group::${name}"
+            west build -p -b "${board}" -d "../build/${name}" "${app}" \
+              -- -DBUILD_VERSION=membrowse < /dev/null || status=1
+            echo "::endgroup::"
+          done < <(jq -r '.[] | [.target_name, .board, .app] | @tsv' .github/membrowse-targets.json)
+          exit "${status}"
+
+      # Pull requests from forks get no secrets. MemBrowse accepts their reports
+      # without a key because the repository is public.
+      - name: Upload reports
+        if: ${{ !cancelled() && steps.changes.outcome == 'success' }}
+        working-directory: zephyr
+        env:
+          MEMBROWSE_API_KEY: ${{ secrets.MEMBROWSE_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          IDENTICAL: ${{ steps.changes.outputs.identical }}
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/membrowse"
+          "${RUNNER_TEMP}/membrowse/bin/pip" install --quiet "membrowse==${MEMBROWSE_VERSION}"
+          for name in $(jq -r '.[].target_name' .github/membrowse-targets.json); do
+            out="../build/${name}/zephyr"
+            if [ "${IDENTICAL}" = "true" ]; then
+              args=(--identical)
+            elif [ -f "${out}/zephyr.elf" ]; then
+              args=("${out}/zephyr.elf" "${out}/linker.cmd"
+                    --map-file "${out}/zephyr.map" --source-root .)
+            else
+              echo "::warning title=MemBrowse::${name} was not built, no report uploaded"
+              continue
+            fi
+            "${RUNNER_TEMP}/membrowse/bin/membrowse" --verbose INFO report "${args[@]}" \
+              --upload --github --dont-fail-on-alerts \
+              --target-name "${name}" --api-key "${MEMBROWSE_API_KEY}" ||
+              echo "::warning title=MemBrowse::No report uploaded for ${name}"
+          done

@@ -1,0 +1,99 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Uploads the memory history of main to MemBrowse, sampling every Nth commit.
+# The last sample is the commit the workflow is started on, so the reports of
+# later pushes continue the history.
+
+name: MemBrowse Onboard
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: Number of commits to build
+        required: true
+        default: '30'
+        type: string
+      interval:
+        description: Distance between two samples, in commits
+        required: true
+        default: '175'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  load-targets:
+    name: Load targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the target list
+        id: targets
+        run: echo "targets=$(jq -c . .github/membrowse-targets.json)" >> "${GITHUB_OUTPUT}"
+
+  onboard:
+    name: ${{ matrix.target_name }}
+    needs: load-targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.load-targets.outputs.targets) }}
+    env:
+      MEMBROWSE_VERSION: 1.5.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: zephyr
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12
+
+      # The compiler cache is off: it would save a new entry on every run and
+      # evict the caches of other workflows.
+      - name: Setup Zephyr project
+        uses: zephyrproject-rtos/action-zephyr-setup@cc223fe61661d8573c1cd3f95f72f90cce729ae9 # v1.0.16
+        with:
+          app-path: zephyr
+          toolchains: arm-zephyr-eabi
+          west-project-filter: -.*,+cmsis_6,+hal_nordic,+hal_stm32
+          enable-ccache: 'false'
+
+      # See membrowse-report.yml for the fixed build version.
+      - name: Build and upload the history
+        working-directory: zephyr
+        env:
+          MEMBROWSE_API_KEY: ${{ secrets.MEMBROWSE_API_KEY }}
+          SAMPLES: ${{ inputs.samples }}
+          INTERVAL: ${{ inputs.interval }}
+          TARGET_NAME: ${{ matrix.target_name }}
+          BOARD: ${{ matrix.board }}
+          APP: ${{ matrix.app }}
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/membrowse"
+          "${RUNNER_TEMP}/membrowse/bin/pip" install --quiet "membrowse==${MEMBROWSE_VERSION}"
+          commits=$(git rev-list --first-parent HEAD |
+            awk -v n="${SAMPLES}" -v step="${INTERVAL}" \
+              '(NR - 1) % step == 0 && count < n { print; count++ }' | tac | xargs)
+          out="../build/${TARGET_NAME}/zephyr"
+          "${RUNNER_TEMP}/membrowse/bin/membrowse" --verbose INFO onboard \
+            --commits "${commits}" \
+            --ld-scripts "${out}/linker.cmd" --map-file "${out}/zephyr.map" --source-root . \
+            "west update -o=--depth=1 -n && west build -p -b ${BOARD} -d ../build/${TARGET_NAME} ${APP} -- -DBUILD_VERSION=membrowse" \
+            "${out}/zephyr.elf" "${TARGET_NAME}" "${MEMBROWSE_API_KEY}"

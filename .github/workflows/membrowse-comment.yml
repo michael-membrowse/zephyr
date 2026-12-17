@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Posts the memory changes measured by membrowse-report.yml on the pull request.
+#
+# The report runs from a pull_request event, whose token is read-only for forks.
+# This runs on workflow_run, which is privileged, so it never checks out or
+# executes pull request code: it only reads the summary of the measured commit
+# from MemBrowse.
+#
+# workflow_run only fires for workflow files on the default branch.
+
+name: MemBrowse PR Comment
+
+on:
+  workflow_run:
+    workflows: ["MemBrowse Memory Report"]
+    types:
+      - completed
+
+permissions:
+  contents: read
+
+jobs:
+  comment:
+    name: Comment on the pull request
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.repository == 'zephyrproject-rtos/zephyr' || vars.MEMBROWSE_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post or update the comment
+        uses: membrowse/membrowse-action/comment-action@eaa0844881e1b4ae2ebce0568bbb1810e43eebcc # v1.5.1
+        with:
+          api_key: ${{ secrets.MEMBROWSE_API_KEY }}
+          commit: ${{ github.event.workflow_run.head_sha }}
+          skip_unchanged: 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
